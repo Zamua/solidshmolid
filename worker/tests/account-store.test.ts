@@ -148,13 +148,13 @@ describe('a link whose grant stopped working', () => {
     await account.placePod('k3x9fqm7', 'l1');
     account.markGrantLost('l1');
     expect((await account.load())!.links[0]!.grantLost).toBe(true);
-    await account.renewLink('l1', 'r2');
+    await account.renewLink('l1', 'renewed-refresh');
     const state = (await account.load())!;
     expect(state.links).toEqual([{ linkId: 'l1', provider: 'dropbox', account: 'dbid:1', grantLost: false }]);
     expect(state.pods[0]!.linkId).toBe('l1');
-    expect(await account.grant('l1')).toEqual({ provider: 'dropbox', refreshToken: 'r2' });
+    expect(await account.grant('l1')).toEqual({ provider: 'dropbox', refreshToken: 'renewed-refresh' });
     expect(ended.forgotten).toEqual(['l1']);
-    expect(JSON.stringify(sql.db.prepare('SELECT refresh FROM storage_link').all())).not.toContain('r2');
+    expect(JSON.stringify(sql.db.prepare('SELECT refresh FROM storage_link').all())).not.toContain('renewed-refresh');
   });
 
   it('keeps the provider grant another link of the same storage account lives on', async () => {

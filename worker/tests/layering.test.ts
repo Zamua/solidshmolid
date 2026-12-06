@@ -12,6 +12,35 @@ import ts from 'typescript';
 // new context states its rule before it gets code.
 const ROOT = new URL('..', import.meta.url).pathname;
 
+// The domain is pure: no network, timers, console or host process. A
+// typecheck cannot hold that line, because the RDF packages the domain may
+// import pull in Node's global types, so read the syntax instead.
+const IO_GLOBALS = new Set([
+  'fetch', 'Request', 'Response', 'Headers', 'caches', 'WebSocket', 'EventSource',
+  'XMLHttpRequest', 'setTimeout', 'setInterval', 'queueMicrotask', 'console',
+  'process', 'Buffer', 'navigator', 'require', 'scheduler',
+]);
+
+function ioGlobalsIn(name: string, text: string): string[] {
+  const found: string[] = [];
+  const visit = (node: ts.Node): void => {
+    if (ts.isIdentifier(node) && IO_GLOBALS.has(node.text) && !isMemberName(node)) {
+      found.push(node.text);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(ts.createSourceFile(name, text, ts.ScriptTarget.ES2022, true));
+  return found;
+}
+
+// `x.fetch`, `{ fetch: 1 }` and `fetch() {}` name a member, not the global.
+function isMemberName(node: ts.Identifier): boolean {
+  const p = node.parent;
+  return (ts.isPropertyAccessExpression(p) && p.name === node)
+    || ((ts.isPropertyAssignment(p) || ts.isMethodDeclaration(p) || ts.isPropertyDeclaration(p)
+      || ts.isPropertySignature(p) || ts.isMethodSignature(p)) && p.name === node);
+}
+
 const ALLOWED: Record<string, string[]> = {
   'domain/shared': ['domain/shared'],
   'domain/pods': ['domain/pods', 'domain/shared'],
@@ -85,5 +114,15 @@ describe('the dependency rules hold', () => {
   it('finds dynamic imports and import types too', () => {
     const found = ts.preProcessFile("const a = await import('../runtime/x.js'); type E = import('cloudflare:workers').Env; export * from './y.js';", true, true);
     expect(found.importedFiles.map((f) => f.fileName).sort()).toEqual(['../runtime/x.js', './y.js', 'cloudflare:workers']);
+  });
+  it('keeps the domain free of I/O globals', () => {
+    for (const f of tsFiles(join(ROOT, 'domain'))) {
+      expect(ioGlobalsIn(f, readFileSync(f, 'utf8')), relative(ROOT, f)).toEqual([]);
+    }
+  });
+
+  it('tells an I/O global from a member of the same name', () => {
+    const text = "// fetch in a comment\nconst a = { fetch: 1 }; a.fetch; class C { console() {} }\nawait fetch('x'); setTimeout(f, 1); const r: Response = x;";
+    expect(ioGlobalsIn('x.ts', text)).toEqual(['fetch', 'setTimeout', 'Response']);
   });
 });

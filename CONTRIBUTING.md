@@ -71,8 +71,9 @@ before it ships.
 through ports; `worker/runtime` holds the Worker, Durable Objects, HTTP
 translation and adapters. `worker/tests/layering.test.ts` enforces the
 dependency rule on imports of every form and on packages; a new folder under
-`domain/` or `app/` needs a rule there first. It does not see ambient globals
-(`fetch`), which stay a matter of review. Provider-specific detail stays inside its adapter;
+`domain/` or `app/` needs a rule there first. It also reads the domain's
+syntax for I/O globals (`fetch`, timers, `console`), which a typecheck cannot
+refuse there because the RDF packages bring in Node's global types. Provider-specific detail stays inside its adapter;
 cross-cutting concerns are wired at the composition root.
 
 ### Simplicity
