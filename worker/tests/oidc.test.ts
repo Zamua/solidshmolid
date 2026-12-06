@@ -1,5 +1,5 @@
 import { SignJWT, base64url, calculateJwkThumbprint, exportJWK, generateKeyPair } from 'jose';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { InvalidCredentials, SolidOidcVerifier } from '../runtime/adapters/solidOidcVerifier.js';
 
 const ISS = 'https://idp.example/';
@@ -279,6 +279,90 @@ describe('lookups a caller can cause', () => {
     expect(fetches.filter((u) => !u.startsWith('https://idp.example/'))).toEqual([]);
   });
 
+  it('refuse a key set with more keys than any issuer needs', async () => {
+    const many = async (n: number) => {
+      reset();
+      const extra = { ...(await exportJWK(otherKeys.publicKey)), alg: 'ES256' };
+      jwks = { keys: [{ ...(await exportJWK(issuerKeys.publicKey)), kid: 'k1', alg: 'ES256' }, ...Array.from({ length: n - 1 }, (_, i) => ({ ...extra, kid: `x${i}` }))] };
+      return verifier().verify(await req(await token(), await proof()));
+    };
+    expect((await many(20))?.webid).toBe(WEBID);
+    await expect(many(21)).rejects.toThrow('the token issuer publishes an unusable key set');
+  });
+
+  it('stop reading an answer at 256 KiB, even one that never ends', async () => {
+    const over = 'x'.repeat(256 * 1024 + 1);
+    const endless = () =>
+      new Response(new ReadableStream({ pull: (c) => c.enqueue(new TextEncoder().encode(' '.repeat(64 * 1024))) }), { headers: { 'Content-Type': 'text/turtle' } });
+    const cases: [string, (url: string) => Response | undefined, string][] = [
+      ['an oversized discovery document', (u) => (u.endsWith('/openid-configuration') ? new Response(`{"pad":"${over}"}`) : undefined), 'the token issuer could not be reached'],
+      ['an oversized key set', (u) => (u.endsWith('/jwks') ? new Response(`{"keys":[],"pad":"${over}"}`) : undefined), 'the token issuer could not be reached'],
+      ['an oversized profile', (u) => (u === 'https://alice.example/profile/card' ? new Response(`# ${over}`, { headers: { 'Content-Type': 'text/turtle' } }) : undefined), 'the WebID profile could not be read'],
+      ['a profile that never ends', (u) => (u === 'https://alice.example/profile/card' ? endless() : undefined), 'the WebID profile could not be read'],
+    ];
+    for (const [what, answer, message] of cases) {
+      reset();
+      await publish(issuerKeys, 'k1');
+      const v = new SolidOidcVerifier({ now: () => NOW });
+      const refusal = (await v.verify(await req(await token(), await proof()), async (u: string) => answer(u) ?? fakeFetch(u)).catch((e: unknown) => e)) as InvalidCredentials;
+      expect(refusal, what).toBeInstanceOf(InvalidCredentials);
+      expect(refusal.message, what).toBe(message);
+      expect(refusal.detail, what).toMatch(/larger than the limit/u);
+    }
+  });
+
+  it('give up on a lookup after five seconds', async () => {
+    reset();
+    await publish(issuerKeys, 'k1');
+    const timeout = vi.spyOn(AbortSignal, 'timeout');
+    const signals: (AbortSignal | null | undefined)[] = [];
+    const v = new SolidOidcVerifier({ now: () => NOW });
+    await v.verify(await req(await token(), await proof()), async (u: string, init?: RequestInit) => (signals.push(init?.signal), fakeFetch(u)));
+    expect(signals).toHaveLength(3);
+    expect(timeout.mock.calls).toEqual([[5_000], [5_000], [5_000]]);
+    expect(signals).toEqual(timeout.mock.results.map((r) => r.value));
+  });
+
+  it('keep what they learned for five minutes, then ask again', async () => {
+    reset();
+    await publish(issuerKeys, 'k1');
+    let now = NOW;
+    const v = new SolidOidcVerifier({ now: () => now });
+    const at = async (ms: number, jti: string) => {
+      now = NOW + ms;
+      const t = await token({ iat: now / 1000, exp: now / 1000 + 300 });
+      await v.verify(await req(t, await proof({ jti, iat: now / 1000 })), fakeFetch);
+    };
+    await at(0, 'a');
+    await at(5 * MINUTE - 1, 'b');
+    expect(fetches).toHaveLength(3);
+    await at(5 * MINUTE, 'c');
+    expect(fetches).toHaveLength(6);
+  });
+
+  it('keep at most 256 WebIDs, forgetting the one learned first', async () => {
+    reset();
+    await publish(issuerKeys, 'k1');
+    const webid = (i: number) => `https://u${i}.example/card#me`;
+    const profiles = async (u: string) => {
+      const m = /^https:\/\/u(\d+)\.example\/card$/u.exec(u);
+      if (!m) return fakeFetch(u);
+      fetches.push(u);
+      return new Response(`<${webid(Number(m[1]))}> <http://www.w3.org/ns/solid/terms#oidcIssuer> <${ISS}>.`, { headers: { 'Content-Type': 'text/turtle' } });
+    };
+    const v = new SolidOidcVerifier({ now: () => NOW });
+    const as = async (i: number, jti: string) => v.verify(await req(await token({ webid: webid(i) }), await proof({ jti })), profiles);
+    for (let i = 0; i < 256; i++) await as(i, `a${i}`);
+    const reads = (i: number) => fetches.filter((u) => u === `https://u${i}.example/card`).length;
+    await as(0, 'b0');
+    expect(reads(0)).toBe(1);
+    await as(256, 'a256');
+    await as(0, 'c0');
+    expect(reads(0)).toBe(2);
+    await as(2, 'b2');
+    expect(reads(2)).toBe(1);
+  });
+
   it('go to plain http in local development', async () => {
     reset();
     const { publicKey } = issuerKeys;
@@ -292,4 +376,8 @@ describe('lookups a caller can cause', () => {
     const t = await token({ iss: 'http://localhost:8787/', webid: 'http://sam.localhost:8787/profile/card#me' });
     expect((await v.verify(await req(t, await proof()), local))?.issuer).toBe('http://localhost:8787/');
   });
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
 });
