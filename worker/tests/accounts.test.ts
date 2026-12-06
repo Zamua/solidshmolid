@@ -4,6 +4,10 @@ import type { ActivityEvent } from '../app/shared/activity.js';
 import { NotFound, StorageUnavailable } from '../app/shared/errors.js';
 import type { AccountRepository, AccountState, Directory, LinkSummary, PendingDeletion, PendingLink, Placement, PodRecord, Pods } from '../app/accounts/ports.js';
 import type { StorageAuthorization } from '../app/storage/ports.js';
+import { Sealer } from '../runtime/adapters/sealing.js';
+import { SqlAccountPods } from '../runtime/adapters/sqlAccountPods.js';
+import { SqlDirectory } from '../runtime/adapters/sqlDirectory.js';
+import { sqlRunner } from './support/fakes.js';
 
 class MemoryAccount implements AccountRepository {
   state: AccountState | null = null;
@@ -84,9 +88,14 @@ class MemoryDirectory implements Directory {
   }
 }
 
-function world() {
-  const accounts = new Map<string, MemoryAccount>();
-  const directory = new MemoryDirectory();
+/** The service over in-memory stores, or over the ones given (the SQL adapters, below). */
+function world<D extends Directory = MemoryDirectory, A extends AccountRepository = MemoryAccount>(stores?: {
+  directory: D;
+  account: (key: string) => A;
+}) {
+  const accounts = new Map<string, A>();
+  const directory = stores?.directory ?? (new MemoryDirectory() as unknown as D);
+  const newAccount = stores?.account ?? (() => new MemoryAccount() as unknown as A);
   const placed: { podId: string; placement: Placement; owner: string; withProfile: boolean }[] = [];
   const declared: { webidPodId: string; owner: string; storagePodId: string }[] = [];
   const dropped: string[] = [];
@@ -120,7 +129,7 @@ function world() {
   const service = new Accounts({
     directory,
     account: (key) => {
-      if (!accounts.has(key)) accounts.set(key, new MemoryAccount());
+      if (!accounts.has(key)) accounts.set(key, newAccount(key));
       return accounts.get(key)!;
     },
     pods,
@@ -137,7 +146,10 @@ function world() {
 const stateOf = (url: string) => new URL(url).searchParams.get('state')!.split('.') as [string, string];
 
 async function connected(person = 'user_dana') {
-  const w = world();
+  return connect(world(), person);
+}
+
+async function connect<W extends { service: Accounts }>(w: W, person = 'user_dana') {
   await w.service.signup(person);
   const [key, nonce] = stateOf(await w.service.beginLink(person, 'dropbox', 'https://x/cb'));
   const state = await w.service.completeLink(person, 'dropbox', key, nonce, 'code', 'https://x/cb');
@@ -433,5 +445,74 @@ describe('usage events', () => {
       { actor: 'pod1xxxx', action: 'storage_linked', detail: 'dropbox' },
       { actor: 'pod1xxxx', action: 'pod_created' },
     ]);
+  });
+});
+
+describe('isolation over the SQL stores', () => {
+  // The properties that keep one person's pods from becoming another's,
+  // checked against the adapters that hold them rather than the fakes above.
+  const KEY = btoa(String.fromCharCode(...new Uint8Array(32).map((_, i) => i)));
+  const POD_DRAW = new Uint8Array(32).fill(7); // the pod id 99999999
+
+  function sqlWorld() {
+    const dirSql = sqlRunner();
+    const draws: Uint8Array[] = [];
+    let n = 0;
+    const sqlDirectory = new SqlDirectory(dirSql, () => 0, () => `key${++n}`, (len) => draws.shift() ?? crypto.getRandomValues(new Uint8Array(len)));
+    // The directory object answers over RPC, so the port is async.
+    const directory: Directory = {
+      accountKeyFor: async (person) => sqlDirectory.accountKeyFor(person),
+      allocatePodId: async (accountKey) => sqlDirectory.allocatePodId(accountKey),
+      retirePodId: async (podId) => sqlDirectory.retirePodId(podId),
+      forget: async (person) => sqlDirectory.forget(person),
+    };
+    const revoked: string[] = [];
+    const account = (_key: string) => {
+      const sql = sqlRunner();
+      return new SqlAccountPods(sql, new Sealer(KEY), (fn) => fn(), { revoke: async (l) => void revoked.push(l), forget: () => {}, wipe: async () => {} });
+    };
+    const podRows = () => dirSql.exec('SELECT pod_id, account_key, state FROM pod_id ORDER BY pod_id').toArray();
+    return { ...world({ directory, account }), dirSql, draws, podRows, revoked };
+  }
+
+  it('keeps a deleted pod id, so a stranger drawing it gets another', async () => {
+    const w = await connect(sqlWorld());
+    w.draws.push(POD_DRAW);
+    const second = (await w.service.addPod('user_dana')).pods[1]!.podId;
+    expect(second).toBe('99999999');
+    await w.service.deletePod('user_dana', second, false);
+    expect(w.podRows().find((r) => r.pod_id === second)).toMatchObject({ state: 'deleted' });
+    w.draws.push(POD_DRAW, new Uint8Array(32).fill(9));
+    const eve = await w.service.signup('user_eve');
+    expect(eve.pods.map((p) => p.podId)).toEqual(['bbbbbbbb']);
+  });
+
+  it('gives two people different account keys and pod ids', async () => {
+    const w = sqlWorld();
+    const dana = await w.service.signup('user_dana');
+    const eve = await w.service.signup('user_eve');
+    expect(dana.key).not.toBe(eve.key);
+    expect(dana.pods[0]!.podId).not.toBe(eve.pods[0]!.podId);
+    expect(w.podRows().map((r) => r.account_key).sort()).toEqual([dana.key, eve.key].sort());
+  });
+
+  it('deletes the account: its ids retired, its grant revoked, the person forgotten', async () => {
+    const w = await connect(sqlWorld());
+    const state = await w.service.addPod('user_dana');
+    await w.service.deleteAccount('user_dana', false);
+    expect(w.podRows().map((r) => r.state)).toEqual(state.pods.map(() => 'deleted'));
+    expect(w.revoked).toEqual([state.links[0]!.linkId]);
+    expect(w.dirSql.exec('SELECT 1 FROM person WHERE person = ?', 'user_dana').toArray()).toEqual([]);
+    expect(await w.service.mine('user_dana')).toBeNull();
+  });
+
+  it('will not confirm deleting a pod already gone from the account', async () => {
+    const w = await connect(sqlWorld());
+    const second = (await w.service.addPod('user_dana')).pods[1]!.podId;
+    const step = await w.service.deletePod('user_dana', second, true);
+    if (!('confirm' in step)) throw new Error('expected a confirmation step');
+    await w.service.deletePod('user_dana', second, false);
+    await expect(w.service.confirmDeletion('user_dana', step.confirm.token, step.confirm.sentence)).rejects.toThrow(NotFound);
+    expect(w.retired).toEqual([{ podId: second, deleteFiles: false }]);
   });
 });
