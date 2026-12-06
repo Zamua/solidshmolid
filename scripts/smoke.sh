@@ -82,6 +82,10 @@ fi
 if [ -n "$POD_URL" ]; then
   request 'profile is public' 200 "$POD_URL/profile/card" && expect 'profile is a profile' "$BODY" 'PersonalProfileDocument'
   request 'root needs credentials' 401 "$POD_URL/" && expect 'root asks for DPoP' "$HEADERS" 'WWW-Authenticate: DPoP'
+  if [ -z "$DEV_WEBID" ]; then
+    # The dev sign-in header names the pod's owner; outside dev it must count for nothing.
+    request 'dev header is ignored' 401 -H "X-Dev-WebID: $POD_URL/profile/card#me" "$POD_URL/"
+  fi
   request 'CORS preflight' 204 -X OPTIONS -H 'Origin: https://app.example' -H 'Access-Control-Request-Method: PUT' "$POD_URL/x" &&
     expect 'preflight echoes origin' "$HEADERS" 'Access-Control-Allow-Origin: https://app.example'
 fi
